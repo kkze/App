@@ -1,3 +1,4 @@
+import ErrorMessageRow from '@components/ErrorMessageRow';
 import {useSession} from '@components/OnyxListItemProvider';
 import PressableWithoutFeedback from '@components/Pressable/PressableWithoutFeedback';
 import {showContextMenuForReport, useShowContextMenuActions, useShowContextMenuState} from '@components/ShowContextMenuContext';
@@ -10,9 +11,11 @@ import useTransactionViolations from '@hooks/useTransactionViolations';
 
 import ControlSelection from '@libs/ControlSelection';
 import {canUseTouchScreen} from '@libs/DeviceCapabilities';
+import {getLatestStringErrorMessage, isReceiptError} from '@libs/ErrorUtils';
 import getNonEmptyStringOnyxID from '@libs/getNonEmptyStringOnyxID';
 import Navigation from '@libs/Navigation/Navigation';
-import {getOriginalMessage, isMoneyRequestAction as isMoneyRequestActionReportActionsUtils} from '@libs/ReportActionsUtils';
+import ReceiptStorage from '@libs/ReceiptStorage';
+import {getOriginalMessage, isMoneyRequestAction as isMoneyRequestActionReportActionsUtils, isSplitBillAction} from '@libs/ReportActionsUtils';
 import {getTransactionDetails, isSettled} from '@libs/ReportUtils';
 import {getReviewNavigationRoute, getTransactionPreviewParticipantIDs} from '@libs/TransactionPreviewUtils';
 import {
@@ -21,6 +24,7 @@ import {
     getTransactionAccessibilityName,
     getTransactionType,
     hasLocallyKnownDistance,
+    hasUploadedReceipt,
     isFailedScanAmountPlaceholder,
     isFetchingWaypointsFromServer,
     isScanning,
@@ -133,7 +137,7 @@ function TransactionPreview(props: TransactionPreviewProps) {
             accessibilityLabel = '';
         }
 
-        return (
+        const preview = (
             <PressableWithoutFeedback
                 onPress={shouldDisableOnPress ? undefined : props.onPreviewPressed}
                 onPressIn={() => canUseTouchScreen() && ControlSelection.block()}
@@ -165,6 +169,33 @@ function TransactionPreview(props: TransactionPreviewProps) {
                     shouldHighlight={shouldHighlight}
                 />
             </PressableWithoutFeedback>
+        );
+
+        // A lost response can leave an error on the action even after the server assigns a receipt ID. The chat row already shows text errors.
+        if (
+            isDeleted ||
+            !action?.errors ||
+            transaction?.receipt?.state !== CONST.IOU.RECEIPT_STATE.SCAN_READY ||
+            hasUploadedReceipt(transaction) ||
+            !isSplitBillAction(action) ||
+            getOriginalMessage(action)?.IOUTransactionID !== transaction.transactionID ||
+            getLatestStringErrorMessage(action.errors)
+        ) {
+            return preview;
+        }
+        const receiptError = Object.values<unknown>(action.errors).find(isReceiptError);
+        if (receiptError?.action !== CONST.IOU.ACTION_PARAMS.START_SPLIT_BILL || receiptError.source !== transaction.receipt.source) {
+            return preview;
+        }
+
+        // Save needs its own press target outside the card. A browser reload can leave an error whose blob URL no longer works.
+        const source = ReceiptStorage.resolve(receiptError.source);
+        const errors = source ? {receipt: {...receiptError, source}} : {receipt: receiptError.message?.trim() || translate('iou.error.receiptFailureMessageShort')};
+        return (
+            <>
+                {preview}
+                <ErrorMessageRow errors={errors} />
+            </>
         );
     }
 
