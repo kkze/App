@@ -43,6 +43,7 @@ import ONYXKEYS from '@src/ONYXKEYS';
 import SCREENS from '@src/SCREENS';
 import {reportPreviewPolicySelector} from '@src/selectors/Policy';
 import {getStableReportSelector} from '@src/selectors/Report';
+import type {ReceiptError} from '@src/types/onyx/Transaction';
 import {isEmptyObject} from '@src/types/utils/EmptyObject';
 
 import type {GestureResponderEvent} from 'react-native';
@@ -183,8 +184,12 @@ function TransactionPreview(props: TransactionPreviewProps) {
         ) {
             return preview;
         }
-        const receiptError = Object.values<unknown>(action.errors).find(isReceiptError);
-        if (receiptError?.action !== CONST.IOU.ACTION_PARAMS.START_SPLIT_BILL || receiptError.source !== transaction.receipt.source) {
+        // Onyx can merge several failures onto one action. Ignore errors for previous files.
+        const receiptSource = transaction.receipt.source;
+        const receiptError = Object.values<unknown>(action.errors).find(
+            (error): error is ReceiptError => isReceiptError(error) && error.action === CONST.IOU.ACTION_PARAMS.START_SPLIT_BILL && error.source === receiptSource,
+        );
+        if (!receiptError) {
             return preview;
         }
 

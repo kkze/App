@@ -8,10 +8,11 @@ import TransactionPreview from '@components/ReportActionItem/TransactionPreview'
 
 import downloadAttachmentFile from '@libs/fileDownload/downloadAttachmentFile';
 import ReceiptStorage from '@libs/ReceiptStorage';
-import {isSplitBillAction} from '@libs/ReportActionsUtils';
+import {getOriginalMessage, isSplitBillAction} from '@libs/ReportActionsUtils';
 import {buildOptimisticIOUReportAction} from '@libs/ReportUtils';
 
 import {getReceiptError} from '@userActions/IOU/MoneyRequestBuilder';
+import {startSplitBill} from '@userActions/IOU/Split';
 
 import CONST from '@src/CONST';
 import ONYXKEYS from '@src/ONYXKEYS';
@@ -20,9 +21,11 @@ import type {Report, ReportAction, Transaction} from '@src/types/onyx';
 import React from 'react';
 import Onyx from 'react-native-onyx';
 
+import getOnyxValue from '../utils/getOnyxValue';
 import * as TestHelper from '../utils/TestHelper';
 import {getCurrencyDecimalsLocal} from '../utils/TestHelper';
 import waitForBatchedUpdatesWithAct from '../utils/waitForBatchedUpdatesWithAct';
+import waitForNetworkPromises from '../utils/waitForNetworkPromises';
 
 TestHelper.setupGlobalFetchMock();
 
@@ -95,7 +98,11 @@ function createFailedSplit(source: string) {
 }
 
 async function renderTransactionPreview(transaction: Transaction, action: ReportAction = iouAction) {
-    await Onyx.set(`${ONYXKEYS.COLLECTION.TRANSACTION}${TRANSACTION_ID}`, transaction);
+    await Onyx.set(`${ONYXKEYS.COLLECTION.TRANSACTION}${transaction.transactionID}`, transaction);
+    return renderStoredPreview(transaction.transactionID, action);
+}
+
+async function renderStoredPreview(transactionID: string, action: ReportAction) {
     const openPreview = jest.fn();
     render(
         <ComposeProviders components={[OnyxListItemProvider, LocaleContextProvider, CurrencyListContextProvider]}>
@@ -104,7 +111,7 @@ async function renderTransactionPreview(transaction: Transaction, action: Report
                 chatReport={undefined}
                 reportID={IOU_REPORT_ID}
                 iouReportID={IOU_REPORT_ID}
-                transactionID={TRANSACTION_ID}
+                transactionID={transactionID}
                 isBillSplit={isSplitBillAction(action)}
                 isTrackExpense={false}
                 transactionPreviewWidth={300}
@@ -166,19 +173,59 @@ describe('TransactionPreview accessibility label', () => {
     });
 
     it('announces a failed split upload and lets the user save the original receipt', async () => {
-        // Given a split whose upload error lives on its chat action and whose receipt is still available
+        // Given a DM and the same network failure setting as Account > Troubleshoot
         const source = 'blob:https://example.com/current';
+        const login = 'sender@example.com';
         ReceiptStorage.retain(source);
-        const {transaction, action} = createFailedSplit(source);
+        await Onyx.set(ONYXKEYS.SESSION, {accountID: 1, email: login});
+        await Onyx.set(`${ONYXKEYS.COLLECTION.REPORT}${IOU_REPORT_ID}`, {
+            reportID: IOU_REPORT_ID,
+            type: CONST.REPORT.TYPE.CHAT,
+            participants: {1: {notificationPreference: CONST.REPORT.NOTIFICATION_PREFERENCE.ALWAYS}, 2: {notificationPreference: CONST.REPORT.NOTIFICATION_PREFERENCE.ALWAYS}},
+        });
+        await Onyx.merge(ONYXKEYS.NETWORK, {shouldFailAllRequests: true});
+        await waitForBatchedUpdatesWithAct();
 
-        // When the user saves the receipt from the error next to the split card
-        const openPreview = await renderTransactionPreview(transaction, action);
-        expect(screen.getByLabelText('Scanning…')).toBeOnTheScreen();
+        // When a scan split fails, render the transaction and action written by StartSplitBill
+        try {
+            startSplitBill({
+                isFirstSplitInBatch: true,
+                getCurrencyDecimals: getCurrencyDecimalsLocal,
+                participants: [{accountID: 2, login: 'recipient@example.com'}],
+                currentUserLogin: login,
+                currentUserAccountID: 1,
+                existingSplitChatReportID: IOU_REPORT_ID,
+                comment: '',
+                currency: CONST.CURRENCY.USD,
+                receipt: {source, name: 'receipt.jpg'},
+                category: undefined,
+                tag: undefined,
+                taxCode: '',
+                taxAmount: 0,
+                quickAction: undefined,
+                policyRecentlyUsedCurrencies: [],
+                policyRecentlyUsedTags: undefined,
+                participantsPolicyTags: {},
+                delegateAccountID: undefined,
+                formatPhoneNumber: TestHelper.formatPhoneNumber,
+            });
+            await waitForNetworkPromises();
+        } finally {
+            await Onyx.merge(ONYXKEYS.NETWORK, {shouldFailAllRequests: false});
+        }
+        const actions = await getOnyxValue(`${ONYXKEYS.COLLECTION.REPORT_ACTIONS}${IOU_REPORT_ID}`);
+        const action = Object.values(actions ?? {}).find(isSplitBillAction);
+        const transactionID = action && getOriginalMessage(action)?.IOUTransactionID;
+        if (!action || !transactionID) {
+            throw new Error('Expected a split action linked to a transaction');
+        }
+        const openPreview = await renderStoredPreview(transactionID, action);
         expect(screen.getByRole(CONST.ROLE.ALERT)).toHaveTextContent('Upload failed. Save your receipt to keep it.');
+        expect(screen.getByLabelText('Scanning…')).toBeOnTheScreen();
         fireEvent.press(screen.getByRole(CONST.ROLE.BUTTON, {name: 'Save'}));
 
-        // Then saving leaves both the local copy and the current chat in place
-        expect(downloadAttachmentFile).toHaveBeenCalledWith(expect.any(Function), source, transaction.receipt?.filename, false);
+        // Then Save downloads the original file without opening the split
+        expect(downloadAttachmentFile).toHaveBeenCalledWith(expect.any(Function), source, 'receipt.jpg', false);
         expect(openPreview).not.toHaveBeenCalled();
         expect(screen.queryByText('Try again')).not.toBeOnTheScreen();
     });
@@ -226,6 +273,21 @@ describe('TransactionPreview accessibility label', () => {
         // Then this card never offers the wrong file for download
         expect(screen.queryByRole(CONST.ROLE.ALERT)).not.toBeOnTheScreen();
         expect(screen.queryByRole(CONST.ROLE.BUTTON, {name: 'Save'})).not.toBeOnTheScreen();
+    });
+
+    it('offers the current receipt when an older failure is still on the action', async () => {
+        // Given two upload failures merged onto the same action
+        const source = 'blob:https://example.com/current-retry';
+        ReceiptStorage.retain(source);
+        const {transaction, action} = createFailedSplit(source);
+        const olderError = getReceiptError({source: 'blob:https://example.com/old'}, 'old.jpg', true, 1, CONST.IOU.ACTION_PARAMS.START_SPLIT_BILL);
+
+        // When the older failure appears first
+        await renderTransactionPreview(transaction, {...action, errors: Object.assign({}, olderError, action.errors)});
+
+        // Then the stale entry cannot hide the current error or provide the wrong file
+        fireEvent.press(screen.getByRole(CONST.ROLE.BUTTON, {name: 'Save'}));
+        expect(downloadAttachmentFile).toHaveBeenCalledWith(expect.any(Function), source, transaction.receipt?.filename, false);
     });
 
     it('leaves the rejection to the chat row when it already has a text error', async () => {
